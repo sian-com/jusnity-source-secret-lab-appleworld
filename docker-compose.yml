@@ -1,0 +1,32 @@
+name: jusnity-lab-d18-main
+
+services:
+  app:
+    build: ./portal
+    environment:
+      LAB_DB_PATH: /data/lab_ops.db
+      LAB_PUBLIC_DIR: /data/public
+    volumes:
+      - lab_data:/data
+
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - app
+    ports:
+      - "127.0.0.1:${LAB_PORT:-20680}:8080"
+
+  # 委託先のソースコード保管場所に見立てたサーバー。
+  # 脆弱：アプリのソース（./portal）をそのまま、誰でも閲覧できる状態で公開している。
+  source_host:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./source_host/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./portal:/srv/source/portal:ro
+    ports:
+      - "127.0.0.1:${LAB_SOURCE_PORT:-20681}:8080"
+
+volumes:
+  lab_data:
