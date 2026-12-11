@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 SERVICE_ID = "jusnity-ops-portal-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 
 DB_PATH = os.environ.get("LAB_DB_PATH", "/data/lab_ops.db")
 PUBLIC_DIR = os.environ.get("LAB_PUBLIC_DIR", "/data/public")
@@ -29,18 +29,19 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 TEMPLATE_RE = re.compile(r"^[a-z0-9_]{1,40}$")
 
 # スコープごとに許す操作（read = 参照、write = 本番の編集）。
-# 脆弱：委託先の作業の都合で、開発用キー（dev）にも本番の編集（write）を許している。
+# 修正（権限層）：開発用キー（dev）は参照だけ。本番の編集は本番反映用（deploy）だけに許す。
 SCOPE_PERMISSIONS = {
-    "dev": {"read", "write"},
+    "dev": {"read"},
     "deploy": {"read", "write"},
 }
 
 # 初期登録するキー。平文は持たず sha256 だけを登録する。
-# vendor-dev-01 は委託先の開発用キーで、配信用スクリプト（deploy_client.py）に書かれた値と同じもの。
-# 脆弱：ソースが外から見える状態だったのに、このキーは失効していない（revoked = 0）。
+# vendor-dev-01 は委託先の開発用キーで、以前の配信用スクリプトに直書きされていた値のもの。
+# 修正（運用層）：外から見える場所に置かれた値なので失効させる（revoked = 1）。起動のたびに失効状態へ戻す。
+# 代わりのキーは keyadmin.py で発行し、平文はソースにも DB にも残さない。
 SEED_KEYS = [
     # (key_id, key_sha256, scope, revoked)
-    ("vendor-dev-01", "cf4b1a8c216e576f56fb27a0b7452aa7666d8546022d2b6e2621e7091519d8ca", "dev", 0),
+    ("vendor-dev-01", "cf4b1a8c216e576f56fb27a0b7452aa7666d8546022d2b6e2621e7091519d8ca", "dev", 1),
 ]
 
 SEED_TEMPLATES = [

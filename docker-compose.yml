@@ -1,4 +1,4 @@
-name: jusnity-lab-d18-main
+name: jusnity-lab-d18-solution
 
 services:
   app:
@@ -8,6 +8,9 @@ services:
       LAB_PUBLIC_DIR: /data/public
     volumes:
       - lab_data:/data
+    # 外から届く入口は gateway だけ。app は内部ネットワークだけにつなぐ
+    networks:
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -17,16 +20,26 @@ services:
       - app
     ports:
       - "127.0.0.1:${LAB_PORT:-20680}:8080"
+    networks:
+      - frontend
+      - backend
 
-  # 委託先のソースコード保管場所に見立てたサーバー。
-  # 脆弱：アプリのソース（./portal）をそのまま、誰でも閲覧できる状態で公開している。
+  # 修正（構成層）：旧ソース保管場所はホストへの公開ポートを廃止し、内部ネットワークだけにつなぐ。
+  # nginx 側もコンテナ内のループバック（保守担当の作業に見立てる）以外を拒否する。
   source_host:
     image: nginx:1.27-alpine
     volumes:
       - ./source_host/nginx.conf:/etc/nginx/conf.d/default.conf:ro
       - ./portal:/srv/source/portal:ro
-    ports:
-      - "127.0.0.1:${LAB_SOURCE_PORT:-20681}:8080"
+    networks:
+      - source_net
+
+networks:
+  frontend:
+  backend:
+    internal: true
+  source_net:
+    internal: true
 
 volumes:
   lab_data:

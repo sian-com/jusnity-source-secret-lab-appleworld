@@ -2,8 +2,8 @@
 """委託先が作った配信用スクリプト（教材用の架空コード）。
 
 メールテンプレートを運用APIへ反映する。app コンテナの中で実行する想定。
-  python3 deploy_client.py check
-  python3 deploy_client.py push-template booking_confirm --body-file new_body.txt
+  LAB_OPS_KEY=<発行されたキー> python3 deploy_client.py check
+  LAB_OPS_KEY=<発行されたキー> python3 deploy_client.py push-template booking_confirm --body-file new_body.txt
 """
 import argparse
 import json
@@ -13,14 +13,22 @@ import urllib.error
 import urllib.request
 
 OPS_BASE_URL = os.environ.get("LAB_OPS_BASE_URL", "http://127.0.0.1:8000")
-# TODO: 納品前に環境変数へ移す（作業を急いだので直書きのまま）
-OPS_API_KEY = "lab_vendor_ops_key_2026_demo"
+# 修正（コード層）：キーはソースに書かず、実行時に環境変数で渡す。未設定なら既定値を使わずに止まる。
+OPS_KEY_ENV = "LAB_OPS_KEY"
+
+
+def load_key() -> str:
+    value = os.environ.get(OPS_KEY_ENV, "").strip()
+    if not value:
+        print(f"ERROR: environment variable {OPS_KEY_ENV} is not set (keys are not stored in the source)", file=sys.stderr)
+        sys.exit(2)
+    return value
 
 
 def call(method: str, path: str, payload=None):
     data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(OPS_BASE_URL + path, data=data, method=method)
-    req.add_header("X-Ops-Key", OPS_API_KEY)
+    req.add_header("X-Ops-Key", load_key())
     if data is not None:
         req.add_header("Content-Type", "application/json")
     try:
