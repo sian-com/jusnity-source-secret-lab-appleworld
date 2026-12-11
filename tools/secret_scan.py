@@ -5,7 +5,8 @@
 
 見つかれば一覧を出して終了コード 1、無ければ 0。値そのものは表示しない（先頭4文字と長さだけ）。
 名前（api_key / ops_key / deploy_key / secret / token / password / credential を含む）と
-代入の形で探す簡易な検出で、すべての書き方を見つけるものではない。
+代入の形（既定値付きの環境変数読み出し、ヘッダーへの直書きを含む）で探す簡易な検出で、
+すべての書き方を見つけるものではない。
 """
 import os
 import re
@@ -17,6 +18,15 @@ QUOTED_RE = re.compile(
 )
 UNQUOTED_RE = re.compile(
     r"(?im)^\s*-?\s*([A-Za-z0-9_]*" + CRED_WORDS + r"[A-Za-z0-9_]*)\s*[:=]\s*([^\s\"'#{}$][^\s\"'#]{11,})\s*$"
+)
+# 既定値付きの環境変数読み出し：os.environ.get("LAB_OPS_KEY", "<値>") / os.getenv("X_TOKEN", "<値>")
+ENV_DEFAULT_RE = re.compile(
+    r"(?i)(?:environ\.get|getenv)\(\s*[\"']([A-Za-z0-9_]*(?:key|token|secret|passw(?:or)?d|credential)[A-Za-z0-9_]*)[\"']"
+    r"\s*,\s*([\"'])([^\"'\s]{12,})\2"
+)
+# ヘッダーへの直書き：add_header("X-Ops-Key", "<値>") / {"X-Ops-Key": "<値>"} / headers["Authorization"] = "<値>"
+HEADER_RE = re.compile(
+    r"(?i)[\"']([A-Za-z0-9-]*(?:key|token|secret|auth)[A-Za-z0-9-]*)[\"']\s*\]?\s*[:,=]\s*([\"'])([^\"'\s]{12,})\2"
 )
 UNQUOTED_SUFFIXES = (".yml", ".yaml", ".env", ".ini", ".cfg", ".conf", ".toml", ".properties")
 NAME_SUFFIX_OK = ("_env", "_var", "_name", "_header", "_id", "_ids", "_sha256", "_hash", "_file", "_path",
@@ -31,12 +41,14 @@ def value_is_ok(name: str, value: str) -> bool:
         return True
     if re.fullmatch(r"[A-Z][A-Z0-9_]+", value):  # 環境変数名
         return True
+    if value.startswith("/"):  # Docker secrets などのファイルの置き場所（/run/secrets/ops_key）
+        return True
     return False
 
 
 def scan_text(path: str, text: str) -> list[str]:
     found = []
-    pats = [QUOTED_RE]
+    pats = [QUOTED_RE, ENV_DEFAULT_RE, HEADER_RE]
     if path.lower().endswith(UNQUOTED_SUFFIXES) or os.path.basename(path).startswith(".env"):
         pats.append(UNQUOTED_RE)
     for pat in pats:

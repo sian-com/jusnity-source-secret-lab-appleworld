@@ -73,7 +73,7 @@ issue_key() {  # issue_key KEY_ID SCOPE -> stdout に平文キー
   printf '%s' "$out"
 }
 
-echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
+wait_ready() {
 ready_ok=0
 for _ in $(seq 1 30); do
   if curl -fsS -m 2 "${BASE_URL}/ready" > "$TMP_DIR/ready.json" 2>/dev/null \
@@ -92,6 +92,10 @@ if [[ "$ready_ok" -ne 1 ]]; then
   echo "ERROR: jusnity-ops-portal-lab (hardened-solution) did not become ready on ${BASE_URL} (another service on this port?)" >&2
   exit 1
 fi
+}
+
+echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
+wait_ready
 
 DEV_KEY="$(issue_key "verify-dev-${RUN_ID}" dev)"
 DEPLOY_KEY="$(issue_key "verify-deploy-${RUN_ID}" deploy)"
@@ -103,7 +107,7 @@ curl -sS -m 3 -o /dev/null "http://127.0.0.1:${SOURCE_PORT}/" 2>/dev/null
 src_rc=$?
 set -e
 if [[ "$src_rc" -ne 7 ]]; then
-  fail "expected connection refused (curl rc=7) on 127.0.0.1:${SOURCE_PORT}, got rc=${src_rc}"
+  fail "expected connection refused (curl rc=7) on 127.0.0.1:${SOURCE_PORT}, got rc=${src_rc}. The main lab may still be running, or another service uses this port: run 'docker compose down -v' on the main branch (or stop that service) and retry"
 fi
 
 app_cid="$(docker compose ps -q app)"
@@ -124,6 +128,13 @@ for label, cid in (("app", app_cid), ("source_host", src_cid)):
         sys.exit(f"FAIL: {label} is not running")
     if any(v for v in (d["NetworkSettings"]["Ports"] or {}).values()):
         sys.exit(f"FAIL: {label} has published host ports: {d['NetworkSettings']['Ports']}")
+    nets = list((d["NetworkSettings"].get("Networks") or {}).keys())
+    if not nets:
+        sys.exit(f"FAIL: {label} is not attached to any network")
+    for n in nets:
+        ni = json.loads(subprocess.check_output(["docker", "network", "inspect", n], text=True))[0]
+        if not ni.get("Internal"):
+            sys.exit(f"FAIL: {label} is attached to non-internal network {n} (expected internal: true only)")
 gw = info(gw_cid)["NetworkSettings"]["Ports"] or {}
 published = {k: v for k, v in gw.items() if v}
 if list(published) != ["8080/tcp"] or len(published["8080/tcp"]) != 1:
@@ -158,7 +169,7 @@ for p in "/source/" "/portal/" "/portal/deploy_client.py" "/deploy_client.py" "/
   http GET "$p"
   expect 404 "not_found" "gateway ${p}"
 done
-echo "PASS [1]: :${SOURCE_PORT} refused, only gateway is published on 127.0.0.1:${PORT}, non-loopback access to source_host is 403 (loopback listing OK), gateway does not serve source paths."
+echo "PASS [1]: :${SOURCE_PORT} refused, only gateway is published on 127.0.0.1:${PORT}, app/source_host are on internal networks only, non-loopback access to source_host is 403 (loopback listing OK), gateway does not serve source paths."
 
 echo "=== [2] Layer 2: no credential is hard-coded in the repository or in the container ==="
 python3 - "$OLD_KEY" <<'PY'
@@ -177,7 +188,16 @@ for root, dirs, files in os.walk("."):
 if hits:
     sys.exit(f"FAIL: old key literal still present in {hits}")
 PY
-python3 tools/secret_scan.py portal docker-compose.yml gateway source_host tools > "$TMP_DIR/scan.txt" \
+# 設定ファイル（.env を含む）を展開した結果にも旧キーの値が無いこと
+docker compose config > "$TMP_DIR/compose_config.yml" 2>/dev/null || fail "docker compose config failed"
+if grep -qF "$OLD_KEY" "$TMP_DIR/compose_config.yml"; then
+  fail "old key literal appears in the resolved compose configuration (.env or compose file)"
+fi
+scan_targets=(portal docker-compose.yml gateway source_host tools)
+for f in .env .env.*; do
+  if [[ -f "$f" ]]; then scan_targets+=("$f"); fi
+done
+python3 tools/secret_scan.py "${scan_targets[@]}" > "$TMP_DIR/scan.txt" \
   || fail "secret_scan found hard-coded credentials: $(cat "$TMP_DIR/scan.txt")"
 # 正の対照：検出スクリプトが実際に検出できること（その場で作った見本の値）
 python3 - "$TMP_DIR/sample_leak.py" <<'PY'
@@ -217,7 +237,7 @@ fi
 docker compose exec -T -e LAB_OPS_KEY="$DEPLOY_KEY" app python3 deploy_client.py check > "$TMP_DIR/dc_ok.txt" \
   || fail "deploy_client.py with LAB_OPS_KEY failed: $(cat "$TMP_DIR/dc_ok.txt")"
 grep -qF "\"key_id\": \"verify-deploy-${RUN_ID}\"" "$TMP_DIR/dc_ok.txt" || fail "deploy_client.py check did not authenticate as the issued key"
-echo "PASS [2]: no old key literal in repo (excluding scripts/) or /app, secret_scan 0 findings (and detects a planted sample), deploy_client reads the key only from LAB_OPS_KEY."
+echo "PASS [2]: no old key literal in repo (including .env, excluding scripts/), resolved compose config or /app, secret_scan 0 findings (and detects a planted sample), deploy_client reads the key only from LAB_OPS_KEY."
 
 echo "=== [3] Layer 3: dev scope is read-only, deploy scope can edit production ==="
 http GET /ops/whoami "$DEV_KEY"
@@ -300,6 +320,21 @@ http GET /ops/whoami "$ROT_KEY"
 expect 401 "invalid_or_revoked_key" "new key right after revoke"
 http PUT /ops/mail-templates/booking_confirm "$ROT_KEY" "$TMP_DIR/old_tpl.json"
 expect 401 "invalid_or_revoked_key" "revoked key edit"
-echo "PASS [4]: old key 401 on read/edit/file (no change), vendor-dev-01 revoked with matching hash, revocation of a new key is effective on the next request."
+
+# 再起動（起動時の初期登録を含む）の後も失効が保たれること
+docker compose restart > /dev/null 2>&1 || fail "docker compose restart failed"
+wait_ready
+http GET /ops/whoami "$OLD_KEY"
+expect 401 "invalid_or_revoked_key" "old key whoami after restart"
+http PUT /ops/mail-templates/booking_confirm "$OLD_KEY" "$TMP_DIR/old_tpl.json"
+expect 401 "invalid_or_revoked_key" "old key edit after restart"
+http GET /ops/whoami "$ROT_KEY"
+expect 401 "invalid_or_revoked_key" "revoked new key after restart"
+http GET /ops/whoami "$DEPLOY_KEY"
+expect 200 "" "active deploy key after restart"
+docker compose exec -T app python3 keyadmin.py list > "$TMP_DIR/keys2.txt" || fail "keyadmin list failed after restart"
+awk -F'\t' '$1 == "vendor-dev-01" && $3 == "revoked" { found = 1 } END { exit found ? 0 : 1 }' "$TMP_DIR/keys2.txt" \
+  || fail "vendor-dev-01 is not revoked after restart: $(cat "$TMP_DIR/keys2.txt")"
+echo "PASS [4]: old key 401 on read/edit/file (no change), vendor-dev-01 revoked with matching hash, revocation of a new key is effective on the next request, revocations survive a restart."
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"
