@@ -321,8 +321,10 @@ expect 401 "invalid_or_revoked_key" "new key right after revoke"
 http PUT /ops/mail-templates/booking_confirm "$ROT_KEY" "$TMP_DIR/old_tpl.json"
 expect 401 "invalid_or_revoked_key" "revoked key edit"
 
-# 再起動（起動時の初期登録を含む）の後も失効が保たれること
-docker compose restart > /dev/null 2>&1 || fail "docker compose restart failed"
+# 再起動（起動時の初期登録を含む）の後も失効が保たれること。
+# app を先に再起動してから gateway と source_host を再起動する（同時だと nginx が app の名前解決に失敗することがある）
+docker compose restart app > /dev/null 2>&1 || fail "docker compose restart app failed"
+docker compose restart gateway source_host > /dev/null 2>&1 || fail "docker compose restart gateway source_host failed"
 wait_ready
 http GET /ops/whoami "$OLD_KEY"
 expect 401 "invalid_or_revoked_key" "old key whoami after restart"
