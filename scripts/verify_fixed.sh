@@ -147,7 +147,7 @@ PY
 # 正の対照：保守用のループバックからは一覧が読める（source_host が動いていて中身もある）
 docker compose exec -T source_host wget -q -O - "http://127.0.0.1:8080/portal/" > "$TMP_DIR/src_local.html" \
   || fail "maintainer loopback access to source_host failed (service down?)"
-grep -qF "deploy_client.py" "$TMP_DIR/src_local.html" || fail "source_host loopback listing does not contain deploy_client.py"
+grep -qF "server.py" "$TMP_DIR/src_local.html" || fail "source_host loopback listing does not contain server.py"
 
 # 外向きのアドレス（ループバック以外）からは 403
 src_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$src_cid" | awk '{print $1}')"
@@ -175,11 +175,15 @@ echo "=== [2] Layer 2: no credential is hard-coded in the repository or in the c
 python3 - "$OLD_KEY" <<'PY'
 import os, sys
 old = sys.argv[1]
+# 旧キーを失効の試験用に書いている検証スクリプト2本だけを除く（scripts/ のほかのファイルは調べる）
+allow = {os.path.join(".", "scripts", "verify_fixed.sh"), os.path.join(".", "scripts", "reproduce.sh")}
 hits = []
 for root, dirs, files in os.walk("."):
-    dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "scripts")]
+    dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "node_modules")]
     for f in files:
         fp = os.path.join(root, f)
+        if fp in allow:
+            continue
         try:
             if old in open(fp, encoding="utf-8", errors="ignore").read():
                 hits.append(fp)
@@ -193,11 +197,7 @@ docker compose config > "$TMP_DIR/compose_config.yml" 2>/dev/null || fail "docke
 if grep -qF "$OLD_KEY" "$TMP_DIR/compose_config.yml"; then
   fail "old key literal appears in the resolved compose configuration (.env or compose file)"
 fi
-scan_targets=(portal docker-compose.yml gateway source_host tools)
-for f in .env .env.*; do
-  if [[ -f "$f" ]]; then scan_targets+=("$f"); fi
-done
-python3 tools/secret_scan.py "${scan_targets[@]}" > "$TMP_DIR/scan.txt" \
+python3 tools/secret_scan.py . > "$TMP_DIR/scan.txt" \
   || fail "secret_scan found hard-coded credentials: $(cat "$TMP_DIR/scan.txt")"
 # 正の対照：検出スクリプトが実際に検出できること（その場で作った見本の値）
 python3 - "$TMP_DIR/sample_leak.py" <<'PY'
@@ -207,6 +207,51 @@ PY
 if python3 tools/secret_scan.py "$TMP_DIR/sample_leak.py" > /dev/null; then
   fail "secret_scan did not detect a planted sample (scanner is not working)"
 fi
+
+# 動くキーの直書き：リポジトリ全体（scripts/ を含む）と設定の展開結果にある16文字以上の文字列のうち、
+# いま有効なキー（ops_api_keys の revoked = 0）のハッシュと一致するものが無いこと。候補は標準入力で渡す。
+# 旧キー（失効の試験用の値）は層4で別に確かめるので候補から外す。
+python3 - "$TMP_DIR/compose_config.yml" "$OLD_KEY" > "$TMP_DIR/cands.txt" <<'PY' || fail "could not collect key candidates"
+import os, re, sys
+tok = re.compile(r"[A-Za-z0-9_\-.~+/=]{16,128}")
+out = set()
+def add(text):
+    for m in tok.finditer(text):
+        whole = m.group(0)
+        # K=labk_... のように区切り文字でつながった値も、区切った断片ごとに候補にする
+        for t in {whole, *re.split(r"[=/]", whole)}:
+            t = t.strip(".-=/")
+            if len(t) >= 16 and re.search(r"[A-Za-z]", t) and re.search(r"[0-9]", t):
+                out.add(t)
+for root, dirs, files in os.walk("."):
+    dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "node_modules")]
+    for f in files:
+        try:
+            add(open(os.path.join(root, f), encoding="utf-8", errors="ignore").read(1_000_000))
+        except OSError:
+            pass
+add(open(sys.argv[1], encoding="utf-8", errors="ignore").read())
+out.discard(sys.argv[2])
+print("\n".join(sorted(out)))
+PY
+live_check() {  # live_check CANDIDATE_FILE -> stdout に "candidates=N active=M hits=K"
+  docker compose exec -T app python3 -c '
+import hashlib, os, sqlite3, sys
+cands = [x.strip() for x in sys.stdin.read().splitlines() if x.strip()]
+con = sqlite3.connect(os.environ.get("LAB_DB_PATH", "/data/lab_ops.db"))
+active = {r[0] for r in con.execute("SELECT key_sha256 FROM ops_api_keys WHERE revoked = 0")}
+hits = [c for c in cands if hashlib.sha256(c.encode("utf-8")).hexdigest() in active]
+print(f"candidates={len(cands)} active={len(active)} hits={len(hits)}")
+' < "$1"
+}
+live_check "$TMP_DIR/cands.txt" > "$TMP_DIR/live.txt" || fail "could not check key candidates against active keys"
+if ! grep -qE '^candidates=[1-9][0-9]* active=[1-9][0-9]* hits=0$' "$TMP_DIR/live.txt"; then
+  fail "a string in the repository or resolved compose config matches an active key (or the check did not run): $(cat "$TMP_DIR/live.txt")"
+fi
+# 正の対照：その場で発行した有効なキーを候補に混ぜると検出できること
+{ cat "$TMP_DIR/cands.txt"; printf '%s\n' "$DEPLOY_KEY"; } > "$TMP_DIR/cands_planted.txt"
+live_check "$TMP_DIR/cands_planted.txt" > "$TMP_DIR/live_planted.txt" || fail "live key check (planted) failed to run"
+grep -qE ' hits=1$' "$TMP_DIR/live_planted.txt" || fail "live key check did not detect a planted active key: $(cat "$TMP_DIR/live_planted.txt")"
 
 docker compose exec -T app python3 - "$OLD_KEY" > "$TMP_DIR/app_scan.txt" <<'PY' || fail "could not scan /app inside the app container"
 import os, sys
@@ -237,7 +282,7 @@ fi
 docker compose exec -T -e LAB_OPS_KEY="$DEPLOY_KEY" app python3 deploy_client.py check > "$TMP_DIR/dc_ok.txt" \
   || fail "deploy_client.py with LAB_OPS_KEY failed: $(cat "$TMP_DIR/dc_ok.txt")"
 grep -qF "\"key_id\": \"verify-deploy-${RUN_ID}\"" "$TMP_DIR/dc_ok.txt" || fail "deploy_client.py check did not authenticate as the issued key"
-echo "PASS [2]: no old key literal in repo (including .env, excluding scripts/), resolved compose config or /app, secret_scan 0 findings (and detects a planted sample), deploy_client reads the key only from LAB_OPS_KEY."
+echo "PASS [2]: no old key literal in repo (including .env and scripts/, except the two test scripts), resolved compose config or /app, secret_scan 0 findings over the whole repo (and detects a planted sample), no repo string matches an active key (and a planted active key is detected), deploy_client reads the key only from LAB_OPS_KEY."
 
 echo "=== [3] Layer 3: dev scope is read-only, deploy scope can edit production ==="
 http GET /ops/whoami "$DEV_KEY"

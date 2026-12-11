@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """納品物の検収で回す、直書きの認証情報らしい代入の簡易検出（教材用に足した関連対策）。
 
-  python3 tools/secret_scan.py portal docker-compose.yml gateway source_host tools
+  python3 tools/secret_scan.py .        # リポジトリ全体（.env などの除外ファイルや scripts/ を含む）
 
 見つかれば一覧を出して終了コード 1、無ければ 0。値そのものは表示しない（先頭4文字と長さだけ）。
 名前（api_key / ops_key / deploy_key / secret / token / password / credential を含む）と
@@ -17,7 +17,7 @@ QUOTED_RE = re.compile(
     r"(?i)\b([A-Za-z0-9_]*" + CRED_WORDS + r"[A-Za-z0-9_]*)[\"']?\s*[:=]\s*([\"'])([^\"'\s]{12,})\2"
 )
 UNQUOTED_RE = re.compile(
-    r"(?im)^\s*-?\s*([A-Za-z0-9_]*" + CRED_WORDS + r"[A-Za-z0-9_]*)\s*[:=]\s*([^\s\"'#{}$][^\s\"'#]{11,})\s*$"
+    r"(?im)^\s*-?\s*(?:export\s+)?([A-Za-z0-9_]*" + CRED_WORDS + r"[A-Za-z0-9_]*)\s*[:=]\s*([^\s\"'#{}$][^\s\"'#]{11,})\s*$"
 )
 # 既定値付きの環境変数読み出し：os.environ.get("LAB_OPS_KEY", "<値>") / os.getenv("X_TOKEN", "<値>")
 ENV_DEFAULT_RE = re.compile(
@@ -28,7 +28,8 @@ ENV_DEFAULT_RE = re.compile(
 HEADER_RE = re.compile(
     r"(?i)[\"']([A-Za-z0-9-]*(?:key|token|secret|auth)[A-Za-z0-9-]*)[\"']\s*\]?\s*[:,=]\s*([\"'])([^\"'\s]{12,})\2"
 )
-UNQUOTED_SUFFIXES = (".yml", ".yaml", ".env", ".ini", ".cfg", ".conf", ".toml", ".properties")
+# 引用符なしの代入（LAB_OPS_KEY=... / export LAB_OPS_KEY=...）も見るファイル（設定ファイルとシェルスクリプト）
+UNQUOTED_SUFFIXES = (".yml", ".yaml", ".env", ".ini", ".cfg", ".conf", ".toml", ".properties", ".sh", ".bash")
 NAME_SUFFIX_OK = ("_env", "_var", "_name", "_header", "_id", "_ids", "_sha256", "_hash", "_file", "_path",
                   "_url", "_len", "_length", "_re", "_pattern", "_scope", "_prefix")
 SKIP_DIRS = {".git", "__pycache__", "node_modules"}
